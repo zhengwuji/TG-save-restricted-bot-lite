@@ -1,0 +1,6 @@
+{
+  "ID": 12345678,
+  "HASH": "your_api_hash_here",
+  "TOKEN": "1234567890:YOUR_BOT_TOKEN_HERE",
+  "STRING": "your_pyrogram_session_string_here"
+}

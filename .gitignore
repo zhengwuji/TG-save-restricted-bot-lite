@@ -1,0 +1,10 @@
+config.json
+*.session
+*.session-journal
+*.db
+*.db-journal
+__pycache__/
+*.pyc
+venv/
+downloads/
+.env
