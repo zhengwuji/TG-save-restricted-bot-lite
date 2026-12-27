@@ -650,8 +650,10 @@ def handle_private(message, chatid, msgid, single=False, processed_groups=None, 
         return False, "Message not found or deleted", None
 
     mgid = getattr(msg, "media_group_id", None)
-    if mgid and not single:
-        if processed_groups is not None and mgid in processed_groups:
+    # Telegram appends ?single when copying links from album posts;
+    # always fetch the whole media group when grouped (or ?single is present).
+    if mgid or single:
+        if mgid and processed_groups is not None and mgid in processed_groups:
             return True, "SKIP_GROUP", None
         try:
             group_msgs = call_with_floodwait(
@@ -664,7 +666,9 @@ def handle_private(message, chatid, msgid, single=False, processed_groups=None, 
                 )
                 if ok:
                     if processed_groups is not None:
-                        processed_groups.add(mgid)
+                        actual_mgid = mgid or getattr(group_msgs[0], "media_group_id", None)
+                        if actual_mgid:
+                            processed_groups.add(actual_mgid)
                     if forwarded_to_custom:
                         bot.send_message(
                             message.chat.id,
@@ -672,6 +676,9 @@ def handle_private(message, chatid, msgid, single=False, processed_groups=None, 
                             reply_to_message_id=message.id,
                         )
                     return True, None, [m.id for m in group_msgs]
+        except ValueError as e:
+            if mgid:
+                log.warning("get_media_group failed for %s/%s: %s", chatid, msgid, e)
         except Exception as e:
             log.warning("get_media_group failed for %s/%s: %s", chatid, msgid, e)
 
@@ -1022,18 +1029,38 @@ def save(client, message):
                 if msg is not None and not getattr(msg, "empty", False):
                     mgid = getattr(msg, "media_group_id", None)
                     try:
-                        if mgid and not single:
-                            if mgid in processed_groups:
+                        # Telegram appends ?single when copying links from album posts;
+                        # always copy the full media group instead of forcing a single message.
+                        if mgid or single:
+                            if mgid and mgid in processed_groups:
                                 copied = True
                             else:
-                                call_with_floodwait(
-                                    lambda: bot.copy_media_group(dest_chat, msg.chat.id, msg.id, reply_to_message_id=reply_to),
-                                    cancel_event=cancel_ev,
-                                )
-                                processed_groups.add(mgid)
-                                copied = True
-                                if forwarded_to_custom:
-                                    bot.send_message(message.chat.id, f"✅ 已转存相册 #{msgid} 到目标频道", reply_to_message_id=message.id)
+                                try:
+                                    copied_msgs = call_with_floodwait(
+                                        lambda: bot.copy_media_group(dest_chat, msg.chat.id, msg.id, reply_to_message_id=reply_to),
+                                        cancel_event=cancel_ev,
+                                    )
+                                    if mgid:
+                                        processed_groups.add(mgid)
+                                    copied = True
+                                    log.info(
+                                        "public copy_media_group ok chat=%s src=%s/%s mgid=%s count=%s",
+                                        message.chat.id, msg.chat.id, msg.id, mgid,
+                                        len(copied_msgs) if copied_msgs else 0,
+                                    )
+                                    if forwarded_to_custom:
+                                        bot.send_message(message.chat.id, f"✅ 已转存相册 #{msgid} 到目标频道", reply_to_message_id=message.id)
+                                except ValueError as ve:
+                                    if mgid:
+                                        raise
+                                    log.info("single param not a media group src=%s/%s: %s", msg.chat.id, msg.id, ve)
+                                    call_with_floodwait(
+                                        lambda: bot.copy_message(dest_chat, msg.chat.id, msg.id, reply_to_message_id=reply_to),
+                                        cancel_event=cancel_ev,
+                                    )
+                                    copied = True
+                                    if forwarded_to_custom:
+                                        bot.send_message(message.chat.id, f"✅ 已转存消息 #{msgid} 到目标频道", reply_to_message_id=message.id)
                         else:
                             call_with_floodwait(
                                 lambda: bot.copy_message(dest_chat, msg.chat.id, msg.id, reply_to_message_id=reply_to),
@@ -1047,7 +1074,11 @@ def save(client, message):
                     except InterruptedError:
                         bot.send_message(message.chat.id, "🛑 任务已取消。", reply_to_message_id=message.id)
                         return
-                    except Exception:
+                    except Exception as e:
+                        log.warning(
+                            "public copy failed chat=%s src=%s/%s mgid=%s single=%s err=%s",
+                            message.chat.id, msg.chat.id, msg.id, mgid, single, e,
+                        )
                         copied = False
 
                 if not copied:
