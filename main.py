@@ -260,28 +260,44 @@ def _safe_remove(path):
             pass
 
 
-# Link parser supporting public, private (/c/), topic (/c/<id>/<topic>/<msg>), bot (/b/), ranges, and query params
-TG_URL_RE = re.compile(r"https?://t\.me/[^\s<>\"']+", re.IGNORECASE)
+# Link parser supporting public, private (/c/), topic (/c/<id>/<topic>/<msg>), bot (/b/), ranges, multi-links, and query params
+TG_URL_RE = re.compile(r"https?://t\.me/(?:(?!https?://)[^\s<>\"'])+", re.IGNORECASE)
+_TRAILING_PUNCT = ",;，。；、)）]】」』>."
 RANGE_RE = re.compile(r"^\s*(\d+)\s*(?:-\s*(\d+)\s*)?$")
+_HORIZ_RANGE_RE = re.compile(r"^[ \t]*-[ \t]*(\d+)")
+
+
+def _clean_tme_url(raw_url: str) -> str:
+    return raw_url.rstrip(_TRAILING_PUNCT)
+
+
+def extract_tme_links(text: str):
+    if not text:
+        return []
+    return [_clean_tme_url(m.group(0)) for m in TG_URL_RE.finditer(text)]
 
 
 def extract_tme_link(text: str):
-    if not text:
-        return None
-    m = TG_URL_RE.search(text)
-    if not m:
-        return None
-    return m.group(0)
+    links = extract_tme_links(text)
+    return links[0] if links else None
 
 
-def parse_tme_post_link(text: str):
-    url = extract_tme_link(text)
-    if not url:
-        return None
+def _is_invite_url(url: str) -> bool:
+    parts = [p for p in urlparse(url).path.split("/") if p]
+    return bool(parts) and (parts[0].startswith("+") or parts[0] == "joinchat")
 
-    tail_match = re.search(re.escape(url) + r"(\s*-\s*\d+)?", text)
-    range_suffix = tail_match.group(1) if tail_match and tail_match.group(1) else ""
 
+def extract_tme_invite_links(text: str):
+    seen = set()
+    invites = []
+    for url in extract_tme_links(text):
+        if _is_invite_url(url) and url not in seen:
+            seen.add(url)
+            invites.append(url)
+    return invites
+
+
+def _parse_single_tme_url(url: str, range_suffix: str = ""):
     parsed = urlparse(url)
     qs = parse_qs(parsed.query, keep_blank_values=True)
     single = "single" in qs
@@ -329,7 +345,9 @@ def parse_tme_post_link(text: str):
         else:
             return None
 
-    msg_expr = (msg_part + range_suffix).strip()
+    # Only attach spaced trailing "- <num>" when msg_part is a single numeric id
+    suffix = range_suffix if (range_suffix and msg_part.isdigit()) else ""
+    msg_expr = (msg_part + suffix).strip()
     rm = RANGE_RE.match(msg_expr)
     if not rm:
         return None
@@ -348,6 +366,29 @@ def parse_tme_post_link(text: str):
         "single": single,
         "raw": url,
     }
+
+
+def parse_tme_post_links(text: str):
+    if not text:
+        return []
+    results = []
+    for m in TG_URL_RE.finditer(text):
+        raw_match = m.group(0)
+        url = _clean_tme_url(raw_match)
+        # Compute end offset after stripping trailing punctuation (if any)
+        trailing_len = len(raw_match) - len(url)
+        tail = text[m.end() - trailing_len:]
+        rm = _HORIZ_RANGE_RE.match(tail)
+        range_suffix = rm.group(0) if rm else ""
+        info = _parse_single_tme_url(url, range_suffix=range_suffix)
+        if info:
+            results.append(info)
+    return results
+
+
+def parse_tme_post_link(text: str):
+    links = parse_tme_post_links(text)
+    return links[0] if links else None
 
 
 def resolve_dest(message):
@@ -784,9 +825,14 @@ https://t.me/b/botusername/4321
 
 **MULTI POSTS**
 
+__支持范围链接，也支持一次粘贴多条链接（换行或空格分隔，可混用不同频道/私密链接/范围/`?single`）__
+
 ```
 https://t.me/xxxx/1001-1010
 https://t.me/c/xxxx/101 - 120
+
+https://t.me/xxxx/1191
+https://t.me/xxxx/1192
 ```
 
 **COMMANDS**
@@ -930,94 +976,140 @@ def save(client, message):
     if "t.me/" not in text.lower():
         return
 
-    # Join invite links
-    if "t.me/+" in text or "t.me/joinchat/" in text:
-        invite = extract_tme_link(text)
-        log.info("invite chat=%s", message.chat.id)
-        if acc is None:
-            bot.send_message(message.chat.id, "**String Session is not Set**", reply_to_message_id=message.id)
-            return
-        try:
-            call_with_floodwait(lambda: acc.join_chat(invite))
-            bot.send_message(message.chat.id, "**Chat Joined**", reply_to_message_id=message.id)
-        except UserAlreadyParticipant:
-            bot.send_message(message.chat.id, "**Chat already Joined**", reply_to_message_id=message.id)
-        except InviteHashExpired:
-            bot.send_message(message.chat.id, "**Invalid or Expired Link**", reply_to_message_id=message.id)
-        except Exception as e:
-            log.warning("join_chat failed chat=%s err=%s", message.chat.id, e)
-            bot.send_message(message.chat.id, f"**Error** : __{e}__", reply_to_message_id=message.id)
-        return
+    # Join invite links (also allow mixed invite + post links in one message)
+    invites = extract_tme_invite_links(text)
+    infos = parse_tme_post_links(text)
 
-    info = parse_tme_post_link(text)
-    if not info:
+    if not invites and not infos:
         log.info("ignored non-post t.me link chat=%s", message.chat.id)
         return
 
-    kind = info["kind"]
-    chat = info["chat"]
-    from_id = info["from_id"]
-    to_id = info["to_id"]
-    single = info["single"]
-    dest_chat, reply_to, forwarded_to_custom = resolve_dest(message)
-    _, dedup_on = get_chat_settings(message.chat.id)
-
-    log.info(
-        "job start chat=%s kind=%s src=%s range=%s-%s single=%s dedup=%s",
-        message.chat.id, kind, chat, from_id, to_id, single, dedup_on,
-    )
-
     cancel_ev = register_cancel_event(message.chat.id)
-    processed_groups = set()
-    skipped_dedup = 0
     try:
-        for msgid in range(from_id, to_id + 1):
+        for i_idx, invite in enumerate(invites):
+            if cancel_ev.is_set():
+                bot.send_message(message.chat.id, "🛑 任务已取消。", reply_to_message_id=message.id)
+                return
+            log.info("invite chat=%s (%s/%s)", message.chat.id, i_idx + 1, len(invites))
+            if acc is None:
+                bot.send_message(message.chat.id, "**String Session is not Set**", reply_to_message_id=message.id)
+                break
+            try:
+                call_with_floodwait(lambda: acc.join_chat(invite), cancel_event=cancel_ev)
+                bot.send_message(message.chat.id, "**Chat Joined**", reply_to_message_id=message.id)
+            except UserAlreadyParticipant:
+                bot.send_message(message.chat.id, "**Chat already Joined**", reply_to_message_id=message.id)
+            except InviteHashExpired:
+                bot.send_message(message.chat.id, "**Invalid or Expired Link**", reply_to_message_id=message.id)
+            except InterruptedError:
+                bot.send_message(message.chat.id, "🛑 任务已取消。", reply_to_message_id=message.id)
+                return
+            except Exception as e:
+                log.warning("join_chat failed chat=%s err=%s", message.chat.id, e)
+                bot.send_message(message.chat.id, f"**Error** : __{e}__", reply_to_message_id=message.id)
+            if i_idx < len(invites) - 1 or infos:
+                if cancel_ev.wait(1):
+                    bot.send_message(message.chat.id, "🛑 任务已取消。", reply_to_message_id=message.id)
+                    return
+
+        if not infos:
+            return
+
+        dest_chat, reply_to, forwarded_to_custom = resolve_dest(message)
+        _, dedup_on = get_chat_settings(message.chat.id)
+
+        # Expand all links into ordered items (no batch cap, no concurrency limit).
+        # Deduplicate identical (kind, chat, msgid) within the same message to prevent accidental double sends.
+        items = []
+        seen_in_batch = set()
+        for info in infos:
+            for msgid in range(info["from_id"], info["to_id"] + 1):
+                src_key = f"{info['kind']}:{info['chat']}:{msgid}"
+                if src_key in seen_in_batch:
+                    continue
+                seen_in_batch.add(src_key)
+                items.append((info, msgid, src_key))
+
+        total_items = len(items)
+        multi_link = len(infos) > 1
+        log.info(
+            "job start chat=%s links=%s total=%s dedup=%s",
+            message.chat.id, len(infos), total_items, dedup_on,
+        )
+
+        processed_groups = set()
+        skip_links = set()
+        ok_count = 0
+        fail_count = 0
+        skipped_dedup = 0
+        skipped_group = 0
+
+        for idx, (info, msgid, src_key) in enumerate(items):
             if cancel_ev.is_set():
                 bot.send_message(
                     message.chat.id,
                     f"🛑 任务已在消息 `#{msgid}` 前取消。",
                     reply_to_message_id=message.id,
                 )
-                log.info("job cancelled chat=%s at=%s", message.chat.id, msgid)
+                log.info("job cancelled chat=%s at=%s/%s", message.chat.id, idx + 1, total_items)
                 return
 
-            src_key = f"{kind}:{chat}:{msgid}"
+            kind = info["kind"]
+            chat = info["chat"]
+            single = info["single"]
+            link_id = (kind, chat, info["raw"])
+            if link_id in skip_links:
+                continue
+
             if dedup_on and is_item_saved(message.chat.id, src_key):
                 skipped_dedup += 1
                 continue
 
+            did_work = False
             if kind in ("private", "bot"):
                 if acc is None:
                     bot.send_message(message.chat.id, "**String Session is not Set**", reply_to_message_id=message.id)
-                    return
+                    fail_count += 1
+                    skip_links.add(link_id)
+                    continue
+                did_work = True
                 try:
                     ok, err, saved_ids = handle_private(
                         message, chat, msgid, single=single,
                         processed_groups=processed_groups, cancel_event=cancel_ev,
                     )
                     if ok:
-                        if err != "SKIP_GROUP" and saved_ids:
-                            for sid in saved_ids:
-                                mark_item_saved(message.chat.id, f"{kind}:{chat}:{sid}")
+                        if err == "SKIP_GROUP":
+                            skipped_group += 1
+                            did_work = False
+                        else:
+                            ok_count += 1
+                            if saved_ids:
+                                for sid in saved_ids:
+                                    mark_item_saved(message.chat.id, f"{kind}:{chat}:{sid}")
                     elif err:
+                        fail_count += 1
                         log.warning("private fail chat=%s src=%s/%s err=%s", message.chat.id, chat, msgid, err)
                         bot.send_message(message.chat.id, f"**Error** : __{err}__", reply_to_message_id=message.id)
                 except InterruptedError:
                     bot.send_message(message.chat.id, "🛑 任务已取消。", reply_to_message_id=message.id)
                     return
                 except Exception as e:
+                    fail_count += 1
                     log.warning("private exc chat=%s src=%s/%s err=%s", message.chat.id, chat, msgid, e)
                     bot.send_message(message.chat.id, f"**Error** : __{e}__", reply_to_message_id=message.id)
             else:
                 try:
                     msg = call_with_floodwait(lambda: bot.get_messages(chat, msgid), cancel_event=cancel_ev)
                 except UsernameNotOccupied:
+                    fail_count += 1
+                    skip_links.add(link_id)
                     bot.send_message(
                         message.chat.id,
                         "**The username is not occupied by anyone**",
                         reply_to_message_id=message.id,
                     )
-                    return
+                    continue
                 except InterruptedError:
                     bot.send_message(message.chat.id, "🛑 任务已取消。", reply_to_message_id=message.id)
                     return
@@ -1026,6 +1118,7 @@ def save(client, message):
                     log.warning("public get_messages failed chat=%s src=%s/%s err=%s", message.chat.id, chat, msgid, e)
 
                 copied = False
+                skip_this_group = False
                 if msg is not None and not getattr(msg, "empty", False):
                     mgid = getattr(msg, "media_group_id", None)
                     try:
@@ -1034,7 +1127,9 @@ def save(client, message):
                         if mgid or single:
                             if mgid and mgid in processed_groups:
                                 copied = True
+                                skip_this_group = True
                             else:
+                                did_work = True
                                 try:
                                     copied_msgs = call_with_floodwait(
                                         lambda: bot.copy_media_group(dest_chat, msg.chat.id, msg.id, reply_to_message_id=reply_to),
@@ -1062,6 +1157,7 @@ def save(client, message):
                                     if forwarded_to_custom:
                                         bot.send_message(message.chat.id, f"✅ 已转存消息 #{msgid} 到目标频道", reply_to_message_id=message.id)
                         else:
+                            did_work = True
                             call_with_floodwait(
                                 lambda: bot.copy_message(dest_chat, msg.chat.id, msg.id, reply_to_message_id=reply_to),
                                 cancel_event=cancel_ev,
@@ -1070,7 +1166,11 @@ def save(client, message):
                             if forwarded_to_custom:
                                 bot.send_message(message.chat.id, f"✅ 已转存消息 #{msgid} 到目标频道", reply_to_message_id=message.id)
                         if copied:
-                            mark_item_saved(message.chat.id, src_key)
+                            if skip_this_group:
+                                skipped_group += 1
+                            else:
+                                ok_count += 1
+                                mark_item_saved(message.chat.id, src_key)
                     except InterruptedError:
                         bot.send_message(message.chat.id, "🛑 任务已取消。", reply_to_message_id=message.id)
                         return
@@ -1084,42 +1184,64 @@ def save(client, message):
                 if not copied:
                     if acc is None:
                         bot.send_message(message.chat.id, "**String Session is not Set**", reply_to_message_id=message.id)
-                        return
+                        fail_count += 1
+                        skip_links.add(link_id)
+                        continue
+                    did_work = True
                     try:
                         ok, err, saved_ids = handle_private(
                             message, chat, msgid, single=single,
                             processed_groups=processed_groups, cancel_event=cancel_ev,
                         )
                         if ok:
-                            if err != "SKIP_GROUP" and saved_ids:
-                                for sid in saved_ids:
-                                    mark_item_saved(message.chat.id, f"{kind}:{chat}:{sid}")
+                            if err == "SKIP_GROUP":
+                                skipped_group += 1
+                                did_work = False
+                            else:
+                                ok_count += 1
+                                if saved_ids:
+                                    for sid in saved_ids:
+                                        mark_item_saved(message.chat.id, f"{kind}:{chat}:{sid}")
                         elif err:
+                            fail_count += 1
                             log.warning("public fallback fail chat=%s src=%s/%s err=%s", message.chat.id, chat, msgid, err)
                             bot.send_message(message.chat.id, f"**Error** : __{err}__", reply_to_message_id=message.id)
                     except InterruptedError:
                         bot.send_message(message.chat.id, "🛑 任务已取消。", reply_to_message_id=message.id)
                         return
                     except Exception as e:
+                        fail_count += 1
                         log.warning("public fallback exc chat=%s src=%s/%s err=%s", message.chat.id, chat, msgid, e)
                         bot.send_message(message.chat.id, f"**Error** : __{e}__", reply_to_message_id=message.id)
 
-            if msgid < to_id:
+            if did_work and idx < total_items - 1:
                 if cancel_ev.wait(3):
                     bot.send_message(
                         message.chat.id,
-                        f"🛑 任务已在消息 `#{msgid + 1}` 前取消。",
+                        f"🛑 任务已在消息 `#{items[idx + 1][1]}` 前取消。",
                         reply_to_message_id=message.id,
                     )
                     return
 
-        if skipped_dedup > 0:
+        if multi_link:
+            summary = f"✅ 批量处理完成：成功 {ok_count} 条"
+            if fail_count > 0:
+                summary += f"，失败 {fail_count} 条"
+            if skipped_dedup > 0:
+                summary += f"，跳过重复 {skipped_dedup} 条"
+            if skipped_group > 0:
+                summary += f"，合并同相册 {skipped_group} 条"
+            bot.send_message(message.chat.id, summary, reply_to_message_id=message.id)
+        elif skipped_dedup > 0:
             bot.send_message(
                 message.chat.id,
                 f"ℹ️ 已跳过 {skipped_dedup} 条重复记录。",
                 reply_to_message_id=message.id,
             )
-        log.info("job done chat=%s src=%s range=%s-%s skipped=%s", message.chat.id, chat, from_id, to_id, skipped_dedup)
+        log.info(
+            "job done chat=%s links=%s ok=%s fail=%s skipped_dedup=%s skipped_group=%s",
+            message.chat.id, len(infos), ok_count, fail_count, skipped_dedup, skipped_group,
+        )
     finally:
         unregister_cancel_event(message.chat.id, cancel_ev)
 
