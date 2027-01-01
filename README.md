@@ -4,11 +4,12 @@
 
 ## 批量链接
 
-支持在一条消息中同时发送多条链接（换行或空格分隔，也可混用范围、不同频道、私密链接与 `?single`）：
+支持在一条消息中同时发送多条链接或范围链接（换行或空格分隔，默认自动按每 10 个合并成一个宫格窗口并移除文案）：
 
 ```text
 https://t.me/example_channel/1191
 https://t.me/example_channel/1192
+https://t.me/example_channel/1188-1197
 ```
 
 ## 快速配置
@@ -25,6 +26,7 @@ cp config.example.json config.json
 
 - `/status` — 查看服务器运行状态摘要（脱敏）
 - `/cancel` — 取消当前对话正在执行的批量任务
+- `/merge on|off` — 开启/关闭批量自动合并窗口（默认 `on`，每窗最多 10 个且移除文案）
 - `/settarget <频道ID|@用户名|off>` — 设置当前对话的自定义转存目标
 - `/target` — 查看当前转存目标与去重开关
 - `/dedup on|off` — 开启/关闭当前对话的链接去重（默认 `off`）

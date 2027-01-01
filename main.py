@@ -5,7 +5,7 @@ import pyrogram.utils
 pyrogram.utils.MIN_CHANNEL_ID = -1009999999999
 pyrogram.utils.MIN_CHAT_ID = -999999999999
 
-from pyrogram import Client, filters
+from pyrogram import Client, filters, raw
 from pyrogram.errors import (
     FloodWait,
     InviteHashExpired,
@@ -75,10 +75,18 @@ def _init_state_db():
                 CREATE TABLE IF NOT EXISTS chat_settings (
                     chat_id INTEGER PRIMARY KEY,
                     target_chat TEXT,
-                    dedup_enabled INTEGER NOT NULL DEFAULT 0
+                    dedup_enabled INTEGER NOT NULL DEFAULT 0,
+                    merge_enabled INTEGER NOT NULL DEFAULT 1
                 )
                 """
             )
+            # Migrate existing DBs that predate merge_enabled (default ON)
+            try:
+                con.execute(
+                    "ALTER TABLE chat_settings ADD COLUMN merge_enabled INTEGER NOT NULL DEFAULT 1"
+                )
+            except sqlite3.OperationalError:
+                pass
             con.execute(
                 """
                 CREATE TABLE IF NOT EXISTS saved_items (
@@ -132,9 +140,41 @@ def set_dedup_enabled(chat_id: int, enabled: bool):
         try:
             con.execute(
                 """
-                INSERT INTO chat_settings (chat_id, target_chat, dedup_enabled)
-                VALUES (?, NULL, ?)
+                INSERT INTO chat_settings (chat_id, target_chat, dedup_enabled, merge_enabled)
+                VALUES (?, NULL, ?, 1)
                 ON CONFLICT(chat_id) DO UPDATE SET dedup_enabled=excluded.dedup_enabled
+                """,
+                (chat_id, 1 if enabled else 0),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+
+def get_merge_enabled(chat_id: int) -> bool:
+    with _db_lock:
+        con = sqlite3.connect(STATE_DB_PATH, timeout=10)
+        try:
+            row = con.execute(
+                "SELECT merge_enabled FROM chat_settings WHERE chat_id=?",
+                (chat_id,),
+            ).fetchone()
+            if not row or row[0] is None:
+                return True
+            return bool(row[0])
+        finally:
+            con.close()
+
+
+def set_merge_enabled(chat_id: int, enabled: bool):
+    with _db_lock:
+        con = sqlite3.connect(STATE_DB_PATH, timeout=10)
+        try:
+            con.execute(
+                """
+                INSERT INTO chat_settings (chat_id, target_chat, dedup_enabled, merge_enabled)
+                VALUES (?, NULL, 0, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET merge_enabled=excluded.merge_enabled
                 """,
                 (chat_id, 1 if enabled else 0),
             )
@@ -431,10 +471,27 @@ def _media_group_bucket(msg_type: str):
     return None
 
 
-def _send_single_private_msg(message, msg, dest_chat, reply_to, cancel_event=None):
+def _get_groupable_media_info(msg):
+    """Return (bucket, file_id) for media types allowed in Telegram sendMediaGroup."""
+    mtype = get_message_type(msg)
+    if mtype == "Photo":
+        return "visual", msg.photo.file_id
+    if mtype == "Video":
+        return "visual", msg.video.file_id
+    if mtype == "Document":
+        return "document", msg.document.file_id
+    if mtype == "Audio":
+        return "audio", msg.audio.file_id
+    return None, None
+
+
+def _send_single_private_msg(message, msg, dest_chat, reply_to, cancel_event=None, strip_caption=False):
     msg_type = get_message_type(msg)
     if not msg_type:
         return False, "Message empty or unsupported"
+
+    cap = "" if strip_caption else msg.caption
+    cap_ent = None if strip_caption else msg.caption_entities
 
     if msg_type == "Text":
         call_with_floodwait(
@@ -482,8 +539,8 @@ def _send_single_private_msg(message, msg, dest_chat, reply_to, cancel_event=Non
                     dest_chat,
                     file_path,
                     thumb=thumb_path,
-                    caption=msg.caption,
-                    caption_entities=msg.caption_entities,
+                    caption=cap,
+                    caption_entities=cap_ent,
                     reply_to_message_id=reply_to,
                     progress=up_cb,
                 ),
@@ -503,8 +560,8 @@ def _send_single_private_msg(message, msg, dest_chat, reply_to, cancel_event=Non
                     width=msg.video.width,
                     height=msg.video.height,
                     thumb=thumb_path,
-                    caption=msg.caption,
-                    caption_entities=msg.caption_entities,
+                    caption=cap,
+                    caption_entities=cap_ent,
                     reply_to_message_id=reply_to,
                     progress=up_cb,
                 ),
@@ -529,8 +586,8 @@ def _send_single_private_msg(message, msg, dest_chat, reply_to, cancel_event=Non
                 lambda: bot.send_voice(
                     dest_chat,
                     file_path,
-                    caption=msg.caption,
-                    caption_entities=msg.caption_entities,
+                    caption=cap,
+                    caption_entities=cap_ent,
                     reply_to_message_id=reply_to,
                     progress=up_cb,
                 ),
@@ -547,8 +604,8 @@ def _send_single_private_msg(message, msg, dest_chat, reply_to, cancel_event=Non
                     dest_chat,
                     file_path,
                     thumb=thumb_path,
-                    caption=msg.caption,
-                    caption_entities=msg.caption_entities,
+                    caption=cap,
+                    caption_entities=cap_ent,
                     reply_to_message_id=reply_to,
                     progress=up_cb,
                 ),
@@ -559,8 +616,8 @@ def _send_single_private_msg(message, msg, dest_chat, reply_to, cancel_event=Non
                 lambda: bot.send_photo(
                     dest_chat,
                     file_path,
-                    caption=msg.caption,
-                    caption_entities=msg.caption_entities,
+                    caption=cap,
+                    caption_entities=cap_ent,
                     reply_to_message_id=reply_to,
                 ),
                 cancel_event=cancel_event,
@@ -577,13 +634,15 @@ def _send_single_private_msg(message, msg, dest_chat, reply_to, cancel_event=Non
             pass
 
 
-def _send_media_group_private(message, group_msgs, dest_chat, reply_to, cancel_event=None):
+def _send_media_group_private(message, group_msgs, dest_chat, reply_to, cancel_event=None, strip_caption=False):
     buckets = {_media_group_bucket(get_message_type(m)) for m in group_msgs}
     if None in buckets or len(buckets) != 1 or len(group_msgs) < 2:
         for m in group_msgs:
             if cancel_event and cancel_event.is_set():
                 return False, "Cancelled"
-            ok, err = _send_single_private_msg(message, m, dest_chat, reply_to, cancel_event)
+            ok, err = _send_single_private_msg(
+                message, m, dest_chat, reply_to, cancel_event, strip_caption=strip_caption
+            )
             if not ok:
                 return ok, err
         return True, None
@@ -634,8 +693,8 @@ def _send_media_group_private(message, group_msgs, dest_chat, reply_to, cancel_e
             if tpath:
                 temp_files.append(tpath)
 
-            cap = m.caption or ""
-            ent = m.caption_entities
+            cap = "" if strip_caption else (m.caption or "")
+            ent = None if strip_caption else m.caption_entities
             if mtype == "Photo":
                 media_items.append(InputMediaPhoto(fpath, caption=cap, caption_entities=ent))
             elif mtype == "Video":
@@ -679,6 +738,78 @@ def _send_media_group_private(message, group_msgs, dest_chat, reply_to, cancel_e
             bot.delete_messages(message.chat.id, [smsg.id])
         except Exception:
             pass
+
+
+def _send_public_merged_group(entries, dest_chat, reply_to, cancel_event=None):
+    """
+    Merge 1..10 public media entries server-side via SendMultiMedia (zero download/upload, captions removed).
+    entries: list of (msg, file_id, src_key, chat, msgid)
+    Returns: ("group" | "single", ok_keys_list, failed_entries_list)
+    """
+    if not entries:
+        return "single", [], []
+    if len(entries) == 1:
+        msg, _, src_key, _, _ = entries[0]
+        try:
+            call_with_floodwait(
+                lambda: bot.copy_message(
+                    dest_chat, msg.chat.id, msg.id, caption="", reply_to_message_id=reply_to
+                ),
+                cancel_event=cancel_event,
+            )
+            return "single", [src_key], []
+        except InterruptedError:
+            raise
+        except Exception as e:
+            log.warning("public single copy failed src=%s err=%s", src_key, e)
+            return "single", [], list(entries)
+
+    try:
+        multi_media = []
+        for _, fid, _, _, _ in entries:
+            media = pyrogram.utils.get_input_media_from_file_id(file_id=fid)
+            multi_media.append(
+                raw.types.InputSingleMedia(
+                    media=media,
+                    random_id=bot.rnd_id(),
+                    message="",
+                )
+            )
+        peer = bot.resolve_peer(dest_chat)
+        call_with_floodwait(
+            lambda: bot.invoke(
+                raw.functions.messages.SendMultiMedia(
+                    peer=peer,
+                    multi_media=multi_media,
+                    reply_to_msg_id=reply_to,
+                ),
+                sleep_threshold=60,
+            ),
+            cancel_event=cancel_event,
+        )
+        return "group", [e[2] for e in entries], []
+    except InterruptedError:
+        raise
+    except Exception as e:
+        log.warning("SendMultiMedia merged batch failed (%s), falling back item-by-item", e)
+        ok_keys = []
+        failed = []
+        for entry in entries:
+            msg, _, src_key, _, _ = entry
+            try:
+                call_with_floodwait(
+                    lambda: bot.copy_message(
+                        dest_chat, msg.chat.id, msg.id, caption="", reply_to_message_id=reply_to
+                    ),
+                    cancel_event=cancel_event,
+                )
+                ok_keys.append(src_key)
+            except InterruptedError:
+                raise
+            except Exception as ie:
+                log.warning("fallback copy failed src=%s err=%s", src_key, ie)
+                failed.append(entry)
+        return "single", ok_keys, failed
 
 
 def handle_private(message, chatid, msgid, single=False, processed_groups=None, cancel_event=None):
@@ -825,7 +956,7 @@ https://t.me/b/botusername/4321
 
 **MULTI POSTS**
 
-__支持范围链接，也支持一次粘贴多条链接（换行或空格分隔，可混用不同频道/私密链接/范围/`?single`）__
+__支持范围链接和多条链接（换行或空格分隔），默认自动按每 10 个合并成一个宫格窗口并移除文案__
 
 ```
 https://t.me/xxxx/1001-1010
@@ -838,8 +969,9 @@ https://t.me/xxxx/1192
 **COMMANDS**
 - `/status` — 查看服务器运行状态摘要
 - `/cancel` — 取消当前对话正在执行的批量任务
+- `/merge on|off` — 开启/关闭批量自动合并窗口（默认 `on`，每窗最多 10 个且移除文案）
 - `/settarget <频道ID|@用户名|off>` — 设置当前对话的自定义转存目标
-- `/target` — 查看当前转存目标与去重开关
+- `/target` — 查看当前转存目标、合并与去重开关
 - `/dedup on|off` — 开启/关闭当前对话的链接去重（默认 `off`）
 - `/myid` — 查看当前对话 Chat ID
 """
@@ -899,11 +1031,13 @@ def cmd_cancel(client, message):
 @bot.on_message(filters.command(["target"]))
 def cmd_target(client, message):
     target_str, dedup = get_chat_settings(message.chat.id)
+    merge = get_merge_enabled(message.chat.id)
     t_disp = target_str if target_str else "当前对话（默认）"
     d_disp = "开启 (`on`)" if dedup else "关闭 (`off`)"
+    m_disp = "开启 (`on`)" if merge else "关闭 (`off`)"
     bot.send_message(
         message.chat.id,
-        f"当前转存目标：`{t_disp}`\n去重开关：{d_disp}",
+        f"当前转存目标：`{t_disp}`\n去重开关：{d_disp}\n批量合并：{m_disp}",
         reply_to_message_id=message.id,
     )
 
@@ -967,9 +1101,30 @@ def cmd_dedup(client, message):
     )
 
 
+@bot.on_message(filters.command(["merge"]))
+def cmd_merge(client, message):
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or parts[1].strip().lower() not in ("on", "off"):
+        cur = get_merge_enabled(message.chat.id)
+        bot.send_message(
+            message.chat.id,
+            f"用法：`/merge on` 或 `/merge off`\n当前状态：`{'on' if cur else 'off'}`",
+            reply_to_message_id=message.id,
+        )
+        return
+    enabled = parts[1].strip().lower() == "on"
+    set_merge_enabled(message.chat.id, enabled)
+    log.info("cmd /merge=%s chat=%s", enabled, message.chat.id)
+    bot.send_message(
+        message.chat.id,
+        f"✅ 当前对话批量合并已{'开启（默认每 10 个合并且移除文案）' if enabled else '关闭（恢复逐条发送）'}。",
+        reply_to_message_id=message.id,
+    )
+
+
 @bot.on_message(
     filters.text
-    & ~filters.command(["start", "help", "status", "cancel", "target", "settarget", "dedup", "myid"])
+    & ~filters.command(["start", "help", "status", "cancel", "merge", "target", "settarget", "dedup", "myid"])
 )
 def save(client, message):
     text = message.text or ""
@@ -1017,6 +1172,7 @@ def save(client, message):
 
         dest_chat, reply_to, forwarded_to_custom = resolve_dest(message)
         _, dedup_on = get_chat_settings(message.chat.id)
+        merge_on = get_merge_enabled(message.chat.id)
 
         # Expand all links into ordered items (no batch cap, no concurrency limit).
         # Deduplicate identical (kind, chat, msgid) within the same message to prevent accidental double sends.
@@ -1032,9 +1188,10 @@ def save(client, message):
 
         total_items = len(items)
         multi_link = len(infos) > 1
+        merge_active = merge_on and total_items > 1
         log.info(
-            "job start chat=%s links=%s total=%s dedup=%s",
-            message.chat.id, len(infos), total_items, dedup_on,
+            "job start chat=%s links=%s total=%s dedup=%s merge=%s",
+            message.chat.id, len(infos), total_items, dedup_on, merge_active,
         )
 
         processed_groups = set()
@@ -1043,6 +1200,93 @@ def save(client, message):
         fail_count = 0
         skipped_dedup = 0
         skipped_group = 0
+        merged_bubbles = 0
+
+        # Separate buffers keep public server-side merge zero-download & fast,
+        # while private/restricted items download & upload in <=10-item groups.
+        pub_buf = {"visual": [], "document": [], "audio": []}
+        priv_buf = {"visual": [], "document": [], "audio": []}
+
+        def _flush_pub(bucket):
+            nonlocal ok_count, fail_count, merged_bubbles
+            entries = pub_buf[bucket]
+            if not entries:
+                return False
+            pub_buf[bucket] = []
+            mode, ok_keys, failed = _send_public_merged_group(entries, dest_chat, reply_to, cancel_event=cancel_ev)
+            if ok_keys:
+                ok_count += len(ok_keys)
+                if mode == "group" and len(ok_keys) >= 2:
+                    merged_bubbles += 1
+                    log.info("public merged group ok chat=%s bucket=%s count=%s", message.chat.id, bucket, len(ok_keys))
+                for k in ok_keys:
+                    mark_item_saved(message.chat.id, k)
+                if forwarded_to_custom and mode == "group":
+                    bot.send_message(message.chat.id, f"✅ 已合并转存 {len(ok_keys)} 条到目标频道", reply_to_message_id=message.id)
+            for entry in failed:
+                _, _, f_key, f_chat, f_mid = entry
+                if acc is None:
+                    fail_count += 1
+                    bot.send_message(message.chat.id, "**String Session is not Set**", reply_to_message_id=message.id)
+                    continue
+                try:
+                    pm = call_with_floodwait(lambda: acc.get_messages(f_chat, f_mid), cancel_event=cancel_ev)
+                    pb, _ = _get_groupable_media_info(pm)
+                    if pb:
+                        priv_buf[pb].append((pm, f_key))
+                        if len(priv_buf[pb]) >= 10:
+                            _flush_priv(pb)
+                    else:
+                        ok, err = _send_single_private_msg(message, pm, dest_chat, reply_to, cancel_ev, strip_caption=True)
+                        if ok:
+                            ok_count += 1
+                            mark_item_saved(message.chat.id, f_key)
+                        elif err:
+                            fail_count += 1
+                            bot.send_message(message.chat.id, f"**Error** : __{err}__", reply_to_message_id=message.id)
+                except InterruptedError:
+                    raise
+                except Exception as fe:
+                    fail_count += 1
+                    log.warning("public merged fallback fail src=%s err=%s", f_key, fe)
+                    bot.send_message(message.chat.id, f"**Error** : __{fe}__", reply_to_message_id=message.id)
+            return bool(ok_keys)
+
+        def _flush_priv(bucket):
+            nonlocal ok_count, fail_count, merged_bubbles
+            entries = priv_buf[bucket]
+            if not entries:
+                return False
+            priv_buf[bucket] = []
+            group_msgs = [e[0] for e in entries]
+            if len(group_msgs) >= 2:
+                ok, err = _send_media_group_private(
+                    message, group_msgs, dest_chat, reply_to, cancel_ev, strip_caption=True
+                )
+                if ok:
+                    ok_count += len(entries)
+                    merged_bubbles += 1
+                    for _, k in entries:
+                        mark_item_saved(message.chat.id, k)
+                    if forwarded_to_custom:
+                        bot.send_message(message.chat.id, f"✅ 已合并转存 {len(entries)} 条到目标频道", reply_to_message_id=message.id)
+                    return True
+                log.warning("private merged group failed (%s), falling back item-by-item", err)
+            sent_any = False
+            for m, k in entries:
+                if cancel_ev.is_set():
+                    raise InterruptedError("Cancelled")
+                ok, err = _send_single_private_msg(message, m, dest_chat, reply_to, cancel_ev, strip_caption=True)
+                if ok:
+                    ok_count += 1
+                    sent_any = True
+                    mark_item_saved(message.chat.id, k)
+                    if forwarded_to_custom:
+                        bot.send_message(message.chat.id, f"✅ 已转存消息 #{m.id} 到目标频道", reply_to_message_id=message.id)
+                elif err:
+                    fail_count += 1
+                    bot.send_message(message.chat.id, f"**Error** : __{err}__", reply_to_message_id=message.id)
+            return sent_any
 
         for idx, (info, msgid, src_key) in enumerate(items):
             if cancel_ev.is_set():
@@ -1072,32 +1316,85 @@ def save(client, message):
                     fail_count += 1
                     skip_links.add(link_id)
                     continue
-                did_work = True
-                try:
-                    ok, err, saved_ids = handle_private(
-                        message, chat, msgid, single=single,
-                        processed_groups=processed_groups, cancel_event=cancel_ev,
-                    )
-                    if ok:
-                        if err == "SKIP_GROUP":
-                            skipped_group += 1
-                            did_work = False
+                if merge_active:
+                    try:
+                        pmsg = call_with_floodwait(lambda: acc.get_messages(chat, msgid), cancel_event=cancel_ev)
+                        if pmsg is None or getattr(pmsg, "empty", False):
+                            fail_count += 1
+                            bot.send_message(message.chat.id, "**Error** : __Message not found or deleted__", reply_to_message_id=message.id)
+                            continue
+                        pmgid = getattr(pmsg, "media_group_id", None)
+                        if pmgid:
+                            if pmgid in processed_groups:
+                                skipped_group += 1
+                                continue
+                            ok, err, saved_ids = handle_private(
+                                message, chat, msgid, single=single,
+                                processed_groups=processed_groups, cancel_event=cancel_ev,
+                            )
+                            did_work = True
+                            if ok:
+                                if err == "SKIP_GROUP":
+                                    skipped_group += 1
+                                    did_work = False
+                                else:
+                                    ok_count += 1
+                                    if saved_ids:
+                                        for sid in saved_ids:
+                                            mark_item_saved(message.chat.id, f"{kind}:{chat}:{sid}")
+                            elif err:
+                                fail_count += 1
+                                bot.send_message(message.chat.id, f"**Error** : __{err}__", reply_to_message_id=message.id)
                         else:
-                            ok_count += 1
-                            if saved_ids:
-                                for sid in saved_ids:
-                                    mark_item_saved(message.chat.id, f"{kind}:{chat}:{sid}")
-                    elif err:
+                            bucket, _ = _get_groupable_media_info(pmsg)
+                            if bucket:
+                                priv_buf[bucket].append((pmsg, src_key))
+                                if len(priv_buf[bucket]) >= 10:
+                                    _flush_priv(bucket)
+                                    did_work = True
+                            else:
+                                did_work = True
+                                ok, err = _send_single_private_msg(message, pmsg, dest_chat, reply_to, cancel_ev, strip_caption=True)
+                                if ok:
+                                    ok_count += 1
+                                    mark_item_saved(message.chat.id, src_key)
+                                elif err:
+                                    fail_count += 1
+                                    bot.send_message(message.chat.id, f"**Error** : __{err}__", reply_to_message_id=message.id)
+                    except InterruptedError:
+                        bot.send_message(message.chat.id, "🛑 任务已取消。", reply_to_message_id=message.id)
+                        return
+                    except Exception as e:
                         fail_count += 1
-                        log.warning("private fail chat=%s src=%s/%s err=%s", message.chat.id, chat, msgid, err)
-                        bot.send_message(message.chat.id, f"**Error** : __{err}__", reply_to_message_id=message.id)
-                except InterruptedError:
-                    bot.send_message(message.chat.id, "🛑 任务已取消。", reply_to_message_id=message.id)
-                    return
-                except Exception as e:
-                    fail_count += 1
-                    log.warning("private exc chat=%s src=%s/%s err=%s", message.chat.id, chat, msgid, e)
-                    bot.send_message(message.chat.id, f"**Error** : __{e}__", reply_to_message_id=message.id)
+                        log.warning("private merge exc chat=%s src=%s/%s err=%s", message.chat.id, chat, msgid, e)
+                        bot.send_message(message.chat.id, f"**Error** : __{e}__", reply_to_message_id=message.id)
+                else:
+                    did_work = True
+                    try:
+                        ok, err, saved_ids = handle_private(
+                            message, chat, msgid, single=single,
+                            processed_groups=processed_groups, cancel_event=cancel_ev,
+                        )
+                        if ok:
+                            if err == "SKIP_GROUP":
+                                skipped_group += 1
+                                did_work = False
+                            else:
+                                ok_count += 1
+                                if saved_ids:
+                                    for sid in saved_ids:
+                                        mark_item_saved(message.chat.id, f"{kind}:{chat}:{sid}")
+                        elif err:
+                            fail_count += 1
+                            log.warning("private fail chat=%s src=%s/%s err=%s", message.chat.id, chat, msgid, err)
+                            bot.send_message(message.chat.id, f"**Error** : __{err}__", reply_to_message_id=message.id)
+                    except InterruptedError:
+                        bot.send_message(message.chat.id, "🛑 任务已取消。", reply_to_message_id=message.id)
+                        return
+                    except Exception as e:
+                        fail_count += 1
+                        log.warning("private exc chat=%s src=%s/%s err=%s", message.chat.id, chat, msgid, e)
+                        bot.send_message(message.chat.id, f"**Error** : __{e}__", reply_to_message_id=message.id)
             else:
                 try:
                     msg = call_with_floodwait(lambda: bot.get_messages(chat, msgid), cancel_event=cancel_ev)
@@ -1129,15 +1426,18 @@ def save(client, message):
                                 copied = True
                                 skip_this_group = True
                             else:
-                                did_work = True
                                 try:
+                                    cm_kwargs = {"reply_to_message_id": reply_to}
+                                    if merge_active:
+                                        cm_kwargs["captions"] = ""
                                     copied_msgs = call_with_floodwait(
-                                        lambda: bot.copy_media_group(dest_chat, msg.chat.id, msg.id, reply_to_message_id=reply_to),
+                                        lambda: bot.copy_media_group(dest_chat, msg.chat.id, msg.id, **cm_kwargs),
                                         cancel_event=cancel_ev,
                                     )
                                     if mgid:
                                         processed_groups.add(mgid)
                                     copied = True
+                                    did_work = True
                                     log.info(
                                         "public copy_media_group ok chat=%s src=%s/%s mgid=%s count=%s",
                                         message.chat.id, msg.chat.id, msg.id, mgid,
@@ -1149,13 +1449,43 @@ def save(client, message):
                                     if mgid:
                                         raise
                                     log.info("single param not a media group src=%s/%s: %s", msg.chat.id, msg.id, ve)
-                                    call_with_floodwait(
-                                        lambda: bot.copy_message(dest_chat, msg.chat.id, msg.id, reply_to_message_id=reply_to),
-                                        cancel_event=cancel_ev,
-                                    )
+                                    bucket, fid = _get_groupable_media_info(msg)
+                                    if merge_active and bucket and fid:
+                                        pub_buf[bucket].append((msg, fid, src_key, chat, msgid))
+                                        if len(pub_buf[bucket]) >= 10:
+                                            _flush_pub(bucket)
+                                            did_work = True
+                                        continue
+                                    did_work = True
+                                    if merge_active:
+                                        call_with_floodwait(
+                                            lambda: bot.copy_message(dest_chat, msg.chat.id, msg.id, caption="", reply_to_message_id=reply_to),
+                                            cancel_event=cancel_ev,
+                                        )
+                                    else:
+                                        call_with_floodwait(
+                                            lambda: bot.copy_message(dest_chat, msg.chat.id, msg.id, reply_to_message_id=reply_to),
+                                            cancel_event=cancel_ev,
+                                        )
                                     copied = True
                                     if forwarded_to_custom:
                                         bot.send_message(message.chat.id, f"✅ 已转存消息 #{msgid} 到目标频道", reply_to_message_id=message.id)
+                        elif merge_active:
+                            bucket, fid = _get_groupable_media_info(msg)
+                            if bucket and fid:
+                                pub_buf[bucket].append((msg, fid, src_key, chat, msgid))
+                                if len(pub_buf[bucket]) >= 10:
+                                    _flush_pub(bucket)
+                                    did_work = True
+                                continue
+                            did_work = True
+                            call_with_floodwait(
+                                lambda: bot.copy_message(dest_chat, msg.chat.id, msg.id, caption="", reply_to_message_id=reply_to),
+                                cancel_event=cancel_ev,
+                            )
+                            copied = True
+                            if forwarded_to_custom:
+                                bot.send_message(message.chat.id, f"✅ 已转存消息 #{msgid} 到目标频道", reply_to_message_id=message.id)
                         else:
                             did_work = True
                             call_with_floodwait(
@@ -1215,7 +1545,7 @@ def save(client, message):
                         bot.send_message(message.chat.id, f"**Error** : __{e}__", reply_to_message_id=message.id)
 
             if did_work and idx < total_items - 1:
-                if cancel_ev.wait(3):
+                if cancel_ev.wait(2 if merge_active else 3):
                     bot.send_message(
                         message.chat.id,
                         f"🛑 任务已在消息 `#{items[idx + 1][1]}` 前取消。",
@@ -1223,8 +1553,26 @@ def save(client, message):
                     )
                     return
 
-        if multi_link:
+        # Flush remaining buffered merged media items
+        try:
+            for b in ("visual", "document", "audio"):
+                if cancel_ev.is_set():
+                    bot.send_message(message.chat.id, "🛑 任务已取消。", reply_to_message_id=message.id)
+                    return
+                _flush_pub(b)
+            for b in ("visual", "document", "audio"):
+                if cancel_ev.is_set():
+                    bot.send_message(message.chat.id, "🛑 任务已取消。", reply_to_message_id=message.id)
+                    return
+                _flush_priv(b)
+        except InterruptedError:
+            bot.send_message(message.chat.id, "🛑 任务已取消。", reply_to_message_id=message.id)
+            return
+
+        if multi_link or merged_bubbles > 0:
             summary = f"✅ 批量处理完成：成功 {ok_count} 条"
+            if merged_bubbles > 0:
+                summary += f"（合并为 {merged_bubbles} 个窗口，已移除文案）"
             if fail_count > 0:
                 summary += f"，失败 {fail_count} 条"
             if skipped_dedup > 0:
@@ -1239,8 +1587,8 @@ def save(client, message):
                 reply_to_message_id=message.id,
             )
         log.info(
-            "job done chat=%s links=%s ok=%s fail=%s skipped_dedup=%s skipped_group=%s",
-            message.chat.id, len(infos), ok_count, fail_count, skipped_dedup, skipped_group,
+            "job done chat=%s links=%s ok=%s merged=%s fail=%s skipped_dedup=%s skipped_group=%s",
+            message.chat.id, len(infos), ok_count, merged_bubbles, fail_count, skipped_dedup, skipped_group,
         )
     finally:
         unregister_cancel_event(message.chat.id, cancel_ev)
